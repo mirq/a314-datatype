@@ -89,6 +89,8 @@ static struct Library *init_library(__reg("a6") struct ExecBase *sys_base,
 		{
 			base->class->cl_Dispatcher.h_Entry =
 				(ULONG (*)())dispatch;
+			/* datatypes.library closes this when an object dies. */
+			base->class->cl_UserData = (ULONG)base;
 			AddClass(base->class);
 			return &base->lib;
 		}
