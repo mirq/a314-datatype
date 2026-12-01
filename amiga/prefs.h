@@ -20,6 +20,8 @@ struct PicPrefs
 	UBYTE ham;		/* 0, 6 or 8 */
 	UBYTE lz4;
 	UBYTE pi_path;		/* let the Pi read files on PI0: itself */
+	UBYTE polled;		/* take bands without a message each */
+	UBYTE linked;		/* LZ4 blocks that reach back, in parts */
 	UBYTE lock_screen;	/* 0, 1 or PIC_AUTO */
 	UWORD max_width;
 	UWORD max_height;

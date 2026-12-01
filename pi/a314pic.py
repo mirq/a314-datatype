@@ -95,7 +95,15 @@ class Session:
         self.future = None
         self.result = None          # kept for animations
         self.raw_limit = 0
+        self.linked = False         # LZ4 blocks that reach back, in parts
         self.cache_key = None
+        # Polled bands (protocol.h, struct A314PicSlot).
+        self.polled = False
+        self.next_slot = 0
+        self.slot_seq = [0, 0]      # last sequence number written
+        self.slot_busy = [False, False]
+        self.polling = False        # a look at the acknowledgements is out
+        self.misses = 0             # looks in a row that freed nothing
         self.last_activity = time.monotonic()
 
     @property
@@ -143,7 +151,8 @@ class Session:
                 self.decode(*proto.DECODE_BODY.unpack(body))
             elif msg_type == proto.BAND_ACK and self.state == SENDING:
                 self.band_ack(seq)
-            elif msg_type == proto.GET_FRAME and self.state == READY:
+            elif msg_type == proto.GET_FRAME and (
+                    self.state == READY or self.all_taken()):
                 self.get_frame(seq, *proto.GET_FRAME_BODY.unpack(body))
             else:
                 raise a314pic_render.RenderError(
@@ -164,11 +173,14 @@ class Session:
         self.address = address
         self.staging_size = size
         self.half = (size // 2) & ~3
+        self.polled = bool(caps & proto.HELLO_POLLED)
         self.state = LOADING
         self.send(proto.pack(
             proto.HELLO_ACK,
-            proto.HELLO_ACK_BODY.pack(proto.VERSION, self.service.caps,
-                                      MAX_FILE_SIZE),
+            proto.HELLO_ACK_BODY.pack(
+                proto.VERSION,
+                self.service.caps | (proto.CAP_POLLED if self.polled else 0),
+                MAX_FILE_SIZE),
             seq=seq))
 
     def file_chunk(self, flags, seq, offset, length, file_offset, total):
@@ -237,6 +249,7 @@ class Session:
             self.file = bytearray()
             if params.flags & proto.P_LZ4:
                 self.raw_limit = min(params.max_raw_band, MAX_RAW_BAND)
+                self.linked = bool(params.flags & proto.P_LINKED)
             self.cache_key = (hashlib.sha1(content).digest(), bytes(data))
             result = self.service.cache.get(self.cache_key)
             if result is not None:
@@ -245,6 +258,16 @@ class Session:
                 self.future = self.service.submit(self, content, params)
 
         self.state = DECODING
+        if self.polled:
+            # Where the slots' numbers start; ahead of the parameters, whose
+            # reply may send the first band at once.
+            self.next_slot = 0
+            self.slot_busy = [False, False]
+            for slot in range(2):
+                self.service.read_mem(
+                    self.address + (slot + 1) * self.half - 1, 1,
+                    lambda data, slot=slot: self.slot_seq.__setitem__(
+                        slot, data[0]))
         self.service.read_mem(self.address + offset, length, params_read)
 
     def rendered(self, result):
@@ -259,8 +282,8 @@ class Session:
             result.total_ms)))
         self.result = result if result.animated else None
         self.free = [0, self.half]
-        self.start_sending(a314pic_bands.bands(result, self.half,
-                                               self.raw_limit))
+        self.start_sending(a314pic_bands.bands(
+            result, self.band_limit, self.raw_limit, self.linked))
 
     def start_sending(self, bands):
         self.state = SENDING
@@ -277,10 +300,85 @@ class Session:
             proto.FRAME_BODY.pack(index, self.result.durations[index]),
             seq=seq))
         self.start_sending(a314pic_bands.frame_bands(
-            self.result, index, base, self.half, self.raw_limit))
+            self.result, index, base, self.band_limit, self.raw_limit,
+            self.linked))
+
+    @property
+    def band_limit(self):
+        return self.half - proto.SLOT.size if self.polled else self.half
+
+    def all_taken(self):
+        """Polled, and the Amiga has taken the END band: it asks for more."""
+        if not (self.polled and self.state == SENDING and self.bands is None
+                and self.result):
+            return False
+        self.slot_busy = [False, False]
+        self.state = READY
+        return True
+
+    def pump_polled(self):
+        """Writes the next band into each slot the Amiga has emptied."""
+        while self.bands is not None and not self.slot_busy[self.next_slot]:
+            slot = self.next_slot
+            band = next(self.bands, None)
+            if band is None:
+                self.bands = None
+                band = a314pic_bands.Band(proto.BAND_END, 0, 0, 0, 0, 0, b'')
+            seq = self.slot_seq[slot] % 255 + 1
+            self.slot_seq[slot] = seq
+            self.slot_busy[slot] = True
+            self.next_slot = slot ^ 1
+            data = band.data + proto.SLOT.pack(
+                band.x, band.y, band.w, band.h, len(band.data), band.kind,
+                band.plane, band.codec, seq)
+            self.pending_writes += 1
+            self.service.write_mem(
+                self.address + (slot + 1) * self.half - len(data), data,
+                self.slot_written)
+        if any(self.slot_busy):
+            self.poll()
+        elif self.bands is None:
+            self.state = READY if self.result else FINISHED
+
+    def slot_written(self):
+        self.pending_writes -= 1
+        if self.alive and self.aborting is not None:
+            self.finish_abort()
+
+    def poll(self):
+        if self.polling:
+            return
+        # An Amiga that is busy elsewhere is not asked a thousand times a
+        # second.
+        if self.misses > 2000:
+            time.sleep(0.005)
+        elif self.misses > 200:
+            time.sleep(0.001)
+        self.polling = True
+        self.service.read_mem(self.address + self.staging_size, 2,
+                              self.polled_acks)
+
+    def polled_acks(self, acks):
+        self.polling = False
+        if not self.alive or self.state != SENDING:
+            return
+        freed = False
+        for slot in range(2):
+            if self.slot_busy[slot] and acks[slot] == self.slot_seq[slot]:
+                self.slot_busy[slot] = False
+                freed = True
+        if freed:
+            self.misses = 0
+            self.last_activity = time.monotonic()
+        else:
+            self.misses += 1
+        self.pump_polled()
 
     def pump(self):
         """Fills every free staging half with the next band."""
+        if self.polled:
+            self.pump_polled()
+            return
         while self.free and self.bands is not None:
             band = next(self.bands, None)
             if band is None:

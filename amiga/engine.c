@@ -22,6 +22,9 @@
 #define PATH_SIZE 256
 /* Largest band after decompression; also the size of that buffer. */
 #define RAW_SIZE 16384UL
+/* For linked LZ4 blocks: a rectangle in parts, and room behind the history. */
+#define PACK_SIZE 16384UL
+#define WINDOW_SIZE (A314PIC_HISTORY + 8 * PACK_SIZE)
 
 void pic_load_prefs(struct PicPrefs *prefs)
 {
@@ -201,6 +204,8 @@ LONG pic_engine_load(struct PicEngine *e, BPTR file, CONST_STRPTR name,
 	if (error)
 		return error;
 	pic_link_attach(e->link, s);
+	if (!e->prefs.polled)
+		s->io.stage_peek = 0;
 	e->staging_size = s->staging_size;
 
 	s->bounce = AllocVec(s->staging_size / 2, MEMF_ANY);
@@ -208,8 +213,22 @@ LONG pic_engine_load(struct PicEngine *e, BPTR file, CONST_STRPTR name,
 		return PICERR_NO_MEMORY;
 	if (e->prefs.lz4)
 	{
-		s->raw = AllocVec(RAW_SIZE, MEMF_ANY);
-		s->raw_size = s->raw ? RAW_SIZE : 0;
+		s->pack = e->prefs.linked ? AllocVec(PACK_SIZE, MEMF_ANY) : 0;
+		s->raw = s->pack ? AllocVec(WINDOW_SIZE, MEMF_ANY) : 0;
+		if (s->raw)
+		{
+			s->pack_size = PACK_SIZE;
+			s->raw_size = WINDOW_SIZE;
+		}
+		else
+		{
+			/* Short of memory: single bands only. */
+			if (s->pack)
+				FreeVec(s->pack);
+			s->pack = 0;
+			s->raw = AllocVec(RAW_SIZE, MEMF_ANY);
+			s->raw_size = s->raw ? RAW_SIZE : 0;
+		}
 	}
 
 	if (pic_hello(s))
@@ -249,6 +268,8 @@ void pic_engine_delete(struct PicEngine *e)
 		FreeVec(e->session.bounce);
 	if (e->session.raw)
 		FreeVec(e->session.raw);
+	if (e->session.pack)
+		FreeVec(e->session.pack);
 	FreeVec(e);
 }
 

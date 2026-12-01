@@ -22,6 +22,7 @@ STRUCTS = {
     'A314PicInfo': (proto.INFO_BODY, 'hdr'),
     'A314PicBand': (proto.BAND_BODY, 'hdr'),
     'A314PicError': (proto.ERROR_BODY, 'hdr'),
+    'A314PicSlot': (proto.SLOT, None),
     'A314PicGetFrame': (proto.GET_FRAME_BODY, 'hdr'),
     'A314PicFrame': (proto.FRAME_BODY, 'hdr'),
 }

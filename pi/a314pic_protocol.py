@@ -30,6 +30,10 @@ CAP_JPEG = 1
 CAP_PNG = 2
 CAP_GIF = 4
 CAP_WEBP = 8
+CAP_POLLED = 0x100
+
+HELLO_POLLED = 1
+CONTROL_SIZE = 8
 
 PATH_AUTO = 0
 PATH_PLANAR = 1
@@ -53,6 +57,7 @@ P_ALPHA = 0x0010
 P_ANIM = 0x0020
 P_HAM = 0x0040
 P_LZ4 = 0x0080
+P_LINKED = 0x0100
 
 NO_TRANSPARENT = 0xffff
 
@@ -63,9 +68,13 @@ I_HAM = 4
 BAND_PALETTE = 1
 BAND_PIXELS = 2
 BAND_DURATIONS = 3
+BAND_END = 4
+BAND_PART = 5
 
 CODEC_RAW = 0
 CODEC_LZ4 = 1
+CODEC_LZ4_LINKED = 2
+HISTORY = 65536
 
 NO_FRAME = 0xffffffff
 MAX_FRAMES = 2000
@@ -95,6 +104,8 @@ PARAMS = struct.Struct('>IIIIBBBBHHIB3xI')
 INFO_BODY = struct.Struct('>IIIIBBBxHHIII')
 # offset, length, x, y, w, h, kind, plane, codec
 BAND_BODY = struct.Struct('>IIHHHHBBBx')
+# x, y, w, h, length, kind, plane, codec, seq: the end of a polled slot
+SLOT = struct.Struct('>HHHHHBBB2xB')
 ERROR_BODY = struct.Struct('>I')            # code, followed by the text
 GET_FRAME_BODY = struct.Struct('>II')       # index, base
 FRAME_BODY = struct.Struct('>II')           # index, duration_ms

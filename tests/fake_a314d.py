@@ -49,6 +49,14 @@ class FakeA314d:
         theirs.close()
 
     def close(self):
+        # Let the service finish what it is saying before the socket goes.
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+            self.sock.settimeout(5)
+            while self.sock.recv(65536):
+                pass
+        except OSError:
+            pass
         self.sock.close()
         try:
             self.proc.wait(timeout=20)
@@ -88,6 +96,8 @@ class FakeA314d:
                 client.check_write(address, len(data))
             self.sram[address:address + len(data)] = data
             self.send(A314d.MSG_WRITE_MEM_RES, 0)
+            for client in list(self.clients.values()):
+                client.wrote()
         elif stream_id in self.clients:
             if msg_type == A314d.MSG_DATA:
                 assert len(payload) <= proto.MAX_MESSAGE, 'message too long'
@@ -118,8 +128,12 @@ class FakeA314d:
             self.clients[client.stream_id] = client
             client.start(self)
         deadline = time.monotonic() + timeout
+        rested = time.monotonic()
         while not all(c.finished for c in clients):
-            if not self.pump(0.05):
+            # A service that polls is never quiet: lazy clients also get
+            # their turn after a while.
+            if not self.pump(0.05) or time.monotonic() - rested > 0.02:
+                rested = time.monotonic()
                 for client in clients:
                     if client.lazy and not client.finished:
                         client.idle()

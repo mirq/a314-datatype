@@ -47,7 +47,8 @@ class Harness(FakeAmiga):
     """A fake_a314d client that is driven by the C program."""
 
     def __init__(self, command, stream_id, data, args, corrupt=None,
-                 hex_io=False):
+                 hex_io=False, corrupt_slot=None):
+        self.corrupt_slot = corrupt_slot    # (offset, bytes) in a trailer
         self.hex_io = hex_io
         self.command = command
         self.stream_id = stream_id
@@ -100,7 +101,11 @@ class Harness(FakeAmiga):
                     daemon.sram[address + a:address + a + n] = get(n)
                 elif op == b'Q':
                     assert a + n <= staging, 'read outside staging'
-                    put(daemon.sram[address + a:address + a + n])
+                    part = bytes(daemon.sram[address + a:address + a + n])
+                    if self.corrupt_slot and n == proto.SLOT.size:
+                        at, new = self.corrupt_slot
+                        part = part[:at] + new + part[at + len(new):]
+                    put(part)
                 elif op == b'F':
                     part = self.data[offset:offset + n]
                     offset += len(part)
@@ -117,6 +122,10 @@ class Harness(FakeAmiga):
                     else:
                         proc.stdin.write(b'%d\n' % len(message))
                         put(message)
+                elif op == b'I':
+                    if not self.inbox:
+                        daemon.pump(0.001)
+                    proc.stdin.write(b'1\n' if self.inbox else b'0\n')
                 elif op == b'O':
                     records.append(parse(get(n)))
                 elif op == b'X':
@@ -203,12 +212,13 @@ class CoreTest:
         assert 'Traceback' not in text, text
 
     def run_c(self, data, version=45, rtg=1, depth=24, anim=0, path='-',
-              staging=4096, prefs=(), corrupt=None, size=None):
+              staging=4096, prefs=(), corrupt=None, size=None,
+              corrupt_slot=None):
         type(self).stream += 2
         args = [str(version), str(rtg), str(depth), str(anim), path,
                 str(len(data) if size is None else size), *prefs]
         harness = Harness(self.command, self.stream, data, args, corrupt,
-                          self.hex_io)
+                          self.hex_io, corrupt_slot)
         return Picture(harness.serve(self.daemon, staging, 1024))
 
     def check(self, picture, source, tolerance=0.0):
@@ -313,7 +323,55 @@ class CoreTest:
             return (message[:offset] + replacement
                     + message[offset + len(replacement):])
         return self.run_c(images.encode(images.gradient(), 'PNG'),
-                          corrupt=corrupt)
+                          corrupt=corrupt, prefs=['polled=no'])
+
+    def test_hostile_slots_are_refused(self):
+        """The same for what a polled band claims about itself."""
+        wide = struct.pack('>H', 0xffff)
+        cases = [(0, wide), (2, wide), (4, wide), (6, wide),    # x, y, w, h
+                 (8, wide),                                     # length
+                 (8, struct.pack('>H', 0)),
+                 (10, b'\x07'), (11, b'\x01'), (12, b'\x01'),   # kind...
+                 (15, b'\x00')]                                 # seq
+        for offset, replacement in cases:
+            with self.subTest(offset=offset, replacement=replacement):
+                p = self.run_c(images.encode(images.gradient(), 'PNG'),
+                               corrupt_slot=(offset, replacement))
+                self.assertEqual(p.error, -3)
+                self.assertEqual(p.abort_result, 0)
+
+    @unittest.skipIf(lz4block is None, 'python lz4 is not installed')
+    def test_linked_blocks(self):
+        """More pixel bytes than the history window holds, in every mix of
+        polled and linked."""
+        source = images.gradient(420, 300)
+        data = images.encode(source, 'PNG')
+        moved = {}
+        for prefs in ([], ['linked=no'], ['polled=no'],
+                      ['polled=no', 'linked=no'], ['lz4=no']):
+            before = self.daemon.bytes_moved
+            p = self.run_c(data, prefs=prefs + ['quality=full'])
+            self.check(p, source)
+            moved[' '.join(prefs)] = self.daemon.bytes_moved - before
+        self.assertLess(moved[''], moved['lz4=no'] * 0.9, moved)
+        self.assertLess(moved['polled=no'], moved['lz4=no'] * 0.9, moved)
+        # Dithered to a palette: only the rows above make it compressible.
+        before = self.daemon.bytes_moved
+        plain = self.run_c(data, rtg=0, depth=8, version=40,
+                           prefs=['linked=no'])
+        middle = self.daemon.bytes_moved
+        packed = self.run_c(data, rtg=0, depth=8, version=40)
+        self.assertEqual(packed.error, 0, packed.text)
+        np.testing.assert_array_equal(packed.rgb(), plain.rgb())
+        self.assertLess(self.daemon.bytes_moved - middle,
+                        (middle - before) * 0.9)
+
+    def test_both_ways_of_handing_over_bands(self):
+        source = images.gradient()
+        data = images.encode(source, 'PNG')
+        for prefs in ([], ['polled=no']):
+            p = self.run_c(data, prefs=prefs + ['quality=full'])
+            self.check(p, source)
 
     def test_hostile_messages_are_refused(self):
         """Nothing the Pi says may take the Amiga outside its buffers."""

@@ -21,8 +21,13 @@
 
 /* The size AllocMemA314() rounds to on the TF4060. */
 #define STAGING_ROUND 64
+/* A314 memory left to other drivers while a picture loads. */
+#define STAGING_RESERVE 1024
 /* Longest ReadMemA314/WriteMemA314: some drivers copy with interrupts off. */
 #define CALL_CHUNK 2048
+
+/* Looks at the staging buffer before a wait for a band starts to sleep. */
+#define SPIN_CALLS 4096
 
 #define CLOSE_TIMEOUT 3		/* seconds */
 #define RETRY_TICKS 10
@@ -283,9 +288,13 @@ LONG pic_link_alloc_staging(struct PicLink *l, ULONG wanted)
 
 		if (largest)
 		{
-			/* Leave half to the others when memory is short. */
-			if (size > largest / 2)
-				size = (largest / 2) &
+			/*
+			 * Bands as large as possible: the time goes into the
+			 * round trip of each. Leave the others a little.
+			 */
+			if (size + STAGING_RESERVE > largest)
+				size = (largest > STAGING_RESERVE ?
+					largest - STAGING_RESERVE : 0) &
 					~(ULONG)(STAGING_ROUND - 1);
 			if (size < A314PIC_MIN_STAGING)
 				size = A314PIC_MIN_STAGING;
@@ -326,6 +335,40 @@ void pic_link_set_timeout(struct PicLink *l, ULONG timeout)
 	l->timeout = timeout;
 }
 
+static UBYTE link_stage_peek(void *ctx, ULONG offset)
+{
+	struct PicLink *l = ctx;
+
+	return *(volatile UBYTE *)(l->staging + offset);
+}
+
+/*
+ * Between two looks at the staging buffer. Bands follow each other within a
+ * millisecond or two, so this spins at first; a Pi that takes longer is
+ * waited for a tick at a time.
+ */
+static LONG link_idle(void *ctx, ULONG count)
+{
+	struct PicLink *l = ctx;
+
+	if (!l->connected)
+		return PICERR_STREAM;
+	/* A posted read notices what the Pi has to say meanwhile. */
+	if (!l->pending[R_READ])
+		start(l, R_READ, A314_READ, l->read_buffer, A314PIC_READ_SIZE);
+	if (CheckIO((struct IORequest *)l->io[R_READ]))
+		return 1;
+	if (SetSignal(0, 0) & l->break_mask)
+		return PICERR_BREAK;
+	if (count >= SPIN_CALLS)
+	{
+		if (count - SPIN_CALLS >= l->timeout * TICKS_PER_SECOND)
+			return PICERR_TIMEOUT;
+		Delay(1);
+	}
+	return 0;
+}
+
 void pic_link_attach(struct PicLink *l, struct PicSession *s)
 {
 	s->io.ctx = l;
@@ -333,6 +376,9 @@ void pic_link_attach(struct PicLink *l, struct PicSession *s)
 	s->io.receive = link_receive;
 	s->io.stage_write = link_stage_write;
 	s->io.stage_read = link_stage_read;
+	/* Only memory the processor reaches itself can be watched. */
+	s->io.stage_peek = l->staging ? link_stage_peek : 0;
+	s->io.idle = l->staging ? link_idle : 0;
 	s->staging_address = l->staging_address;
 	s->staging_size = l->staging_size;
 }

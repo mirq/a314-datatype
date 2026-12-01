@@ -11,11 +11,13 @@ void pic_default_prefs(struct PicPrefs *p)
 	p->ham = 0;
 	p->lz4 = 1;
 	p->pi_path = 1;
+	p->polled = 1;
+	p->linked = 1;
 	p->lock_screen = PIC_AUTO;
 	p->max_width = 8192;
 	p->max_height = 8192;
 	p->mem_share = 50;
-	p->staging_kb = 4;
+	p->staging_kb = 12;
 	p->hello_timeout = 15;
 	p->timeout = 60;
 	p->background = 0;
@@ -124,6 +126,10 @@ int pic_set_pref(struct PicPrefs *p, const char *key, const char *value)
 		return boolean(value, &p->lz4);
 	if (same(key, "pipath"))
 		return boolean(value, &p->pi_path);
+	if (same(key, "polled"))
+		return boolean(value, &p->polled);
+	if (same(key, "linked"))
+		return boolean(value, &p->linked);
 	if (same(key, "depth"))
 	{
 		if (same(value, "auto"))

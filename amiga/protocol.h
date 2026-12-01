@@ -10,6 +10,12 @@
  * Control messages travel over the a314 stream (never more than 252 bytes).
  * Everything of variable size (file data, decode parameters, palette, pixels)
  * goes through the staging buffer in A314 shared memory.
+ *
+ * Bands are handed over in one of two ways. With messages: a BAND message
+ * per band, answered by BAND_ACK, and DONE at the end. Polled, if both sides
+ * said so in HELLO and HELLO_ACK: no message at all, see struct A314PicSlot.
+ * A stream message costs a314d some ten SPI transfers, which is most of the
+ * time a small band takes.
  */
 #ifndef A314PIC_PROTOCOL_H
 #define A314PIC_PROTOCOL_H
@@ -56,6 +62,17 @@ struct A314PicHdr
 #define A314PIC_CAP_PNG		2
 #define A314PIC_CAP_GIF		4
 #define A314PIC_CAP_WEBP	8
+#define A314PIC_CAP_POLLED	0x100	/* bands will be handed over polled */
+
+/* HELLO capabilities. */
+#define A314PIC_HELLO_POLLED	1	/* the Amiga can watch the staging buffer */
+
+/*
+ * An Amiga that offers polling reports a staging size without these bytes,
+ * which follow the buffer: the acknowledgement of slot 0, of slot 1, and six
+ * unused ones. The Amiga clears them before HELLO; the Pi never writes them.
+ */
+#define A314PIC_CONTROL_SIZE	8
 
 struct A314PicHello
 {
@@ -123,6 +140,8 @@ struct A314PicDecode
 #define A314PIC_P_ANIM		0x0020	/* deliver as an animation */
 #define A314PIC_P_HAM		0x0040	/* planar truecolour: depth 6 or 8 */
 #define A314PIC_P_LZ4		0x0080	/* compressed bands are understood */
+/* PART bands and LZ4_LINKED blocks are understood; needs P_LZ4. */
+#define A314PIC_P_LINKED	0x0100
 
 /*
  * Followed by ncolors * 3 bytes (R, G, B) when palette_mode is LOCKED.
@@ -144,7 +163,8 @@ struct A314PicParams
 	ULONG background;	/* 0x00RRGGBB, under transparent pixels */
 	UBYTE screen_depth;
 	UBYTE reserved[3];
-	ULONG max_raw_band;	/* largest band after decompression */
+	/* largest rectangle in bytes, compressed as well as not */
+	ULONG max_raw_band;
 };
 
 #define A314PIC_NO_TRANSPARENT	0xffff
@@ -182,8 +202,24 @@ struct A314PicInfo
 /* x = first frame, w = count, one big-endian UWORD of milliseconds each */
 #define A314PIC_BAND_DURATIONS	3
 
+/*
+ * The start of a rectangle of pixels that does not fit one band: its bytes
+ * go on in the next band, and the last of them is a PIXELS band. All carry
+ * the same rectangle and codec. Only with A314PIC_P_LINKED, and never more
+ * bytes together than max_raw_band.
+ */
+#define A314PIC_BAND_PART	5
+
 #define A314PIC_CODEC_RAW	0
 #define A314PIC_CODEC_LZ4	1	/* one LZ4 block */
+/*
+ * An LZ4 block that may copy from the pixel bytes of the rectangles before
+ * it, as far back as A314PIC_HISTORY, counted from DECODE or GET_FRAME on.
+ * A photograph dithered to a palette has little to offer a block on its own;
+ * with the rows above in reach it shrinks by a fifth to a half.
+ */
+#define A314PIC_CODEC_LZ4_LINKED	2
+#define A314PIC_HISTORY		65536
 
 /*
  * Animations (A314PIC_P_ANIM, always the planar path): INFO, PALETTE bands,
@@ -226,6 +262,35 @@ struct A314PicBand
 	UBYTE plane;
 	UBYTE codec;
 	UBYTE reserved;
+};
+
+/*
+ * Polled bands. The two halves of the staging buffer are slots, used in turn
+ * starting with slot 0 after DECODE and carrying on after GET_FRAME. A slot
+ * ends in this trailer and the band's bytes come right before it, so that the
+ * Pi writes both in one transfer, the sequence number last.
+ *
+ * The sequence numbers of a slot count 1 to 255 and round again. The first
+ * one after DECODE follows whatever the slot's last byte held when DECODE was
+ * sent: both sides read it then. The Amiga takes a band when it sees the
+ * number it expects, copies the band and stores the number in the slot's
+ * acknowledgement byte; the Pi reads those bytes and may then write the slot
+ * again. A band of kind END (no data) replaces DONE.
+ */
+#define A314PIC_BAND_END	4
+
+struct A314PicSlot
+{
+	UWORD x;
+	UWORD y;
+	UWORD w;
+	UWORD h;
+	UWORD length;		/* bytes before the trailer */
+	UBYTE kind;
+	UBYTE plane;
+	UBYTE codec;
+	UBYTE reserved[2];
+	UBYTE seq;
 };
 
 #define A314PIC_ERR_PROTOCOL	1

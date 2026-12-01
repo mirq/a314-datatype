@@ -11,6 +11,7 @@
  *   R 0 0    receive: reply is "n\n" and n bytes, or a negative n
  *   W off n  write staging
  *   Q off n  read staging: reply n bytes
+ *   I c 0    idle while polling: reply "1\n" if a message waits, else "0\n"
  *   F 0 n    read the file: reply "n\n" and n bytes
  *   O 0 n    output: n bytes of result records
  *   X c 0    exit with session error c
@@ -117,6 +118,20 @@ static void io_stage_read(void *ctx, void *dst, ULONG offset, ULONG n)
 	reply_bytes(dst, n);
 }
 
+static UBYTE io_stage_peek(void *ctx, ULONG offset)
+{
+	UBYTE value;
+
+	io_stage_read(ctx, &value, offset, 1);
+	return value;
+}
+
+static LONG io_idle(void *ctx, ULONG count)
+{
+	request('I', count, 0, 0);
+	return reply_number();
+}
+
 static LONG io_file_read(void *ctx, void *dst, ULONG n)
 {
 	long got;
@@ -196,7 +211,8 @@ static void sink_durations(void *ctx, UWORD first, UWORD count,
 
 int main(int argc, char **argv)
 {
-	static ULONG bounce[8192 / 4], raw[16384 / 4];
+	static ULONG bounce[8192 / 4], raw[(65536 + 32768) / 4];
+	static ULONG pack[8192 / 4];
 	static UBYTE locked[768];
 	struct PicSession s;
 	struct PicPrefs prefs;
@@ -217,11 +233,15 @@ int main(int argc, char **argv)
 	s.io.stage_write = io_stage_write;
 	s.io.stage_read = io_stage_read;
 	s.io.file_read = io_file_read;
+	s.io.stage_peek = io_stage_peek;
+	s.io.idle = io_idle;
 	s.staging_address = strtoul(argv[1], 0, 0);
 	s.staging_size = strtoul(argv[2], 0, 0);
 	s.bounce = (UBYTE *)bounce;
 	s.raw = (UBYTE *)raw;
 	s.raw_size = sizeof(raw);
+	s.pack = (UBYTE *)pack;
+	s.pack_size = sizeof(pack);
 
 	memset(&target, 0, sizeof(target));
 	target.picture_version = atoi(argv[3]);
@@ -255,6 +275,10 @@ int main(int argc, char **argv)
 			return 2;
 	}
 	palette = pic_make_params(&params, &prefs, &target);
+	if (!prefs.polled)
+		s.io.stage_peek = 0;
+	if (!prefs.linked)
+		s.pack = 0;
 
 	sink.ctx = 0;
 	sink.info = sink_info;

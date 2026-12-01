@@ -22,6 +22,12 @@ static int extend(const UBYTE **src, const UBYTE *end, ULONG *length)
 LONG lz4_decompress(const UBYTE *src, ULONG src_length,
 		    UBYTE *dst, ULONG dst_size)
 {
+	return lz4_decompress_linked(src, src_length, dst, dst_size, 0);
+}
+
+LONG lz4_decompress_linked(const UBYTE *src, ULONG src_length,
+			   UBYTE *dst, ULONG dst_size, ULONG history)
+{
 	const UBYTE *end = src + src_length;
 	UBYTE *out = dst;
 	UBYTE *out_end = dst + dst_size;
@@ -48,7 +54,7 @@ LONG lz4_decompress(const UBYTE *src, ULONG src_length,
 			return -1;
 		offset = src[0] | ((ULONG)src[1] << 8);	/* little-endian */
 		src += 2;
-		if (offset == 0 || offset > (ULONG)(out - dst))
+		if (offset == 0 || offset > (ULONG)(out - dst) + history)
 			return -1;
 
 		length = token & 15;

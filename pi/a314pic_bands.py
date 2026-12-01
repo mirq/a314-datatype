@@ -14,6 +14,10 @@ except ImportError:                     # compression is optional
 
 # A compressed band is only sent if it is this much smaller.
 LZ4_WORTHWHILE = 0.85
+# Linked blocks: any gain counts, the bands are filled to the brim anyway.
+LINKED_WORTHWHILE = 0.97
+# Level 3 gets within a tenth of level 9 at a quarter of the time.
+LINKED_LEVEL = 3
 # Changed rows closer than this are sent as one rectangle.
 DELTA_MERGE_ROWS = 4
 
@@ -65,8 +69,33 @@ class Plane:
                     yield left, row, min(seg, x + w - left), 1
 
 
-def pixel_bands(plane, number, rect, limit, raw_limit):
-    """raw_limit above 0 allows LZ4, with that much after decompression."""
+def linked_bands(plane, number, rect, limit, raw_limit, history):
+    """Rectangles of up to raw_limit bytes, each an LZ4 block that may copy
+    from the pixel bytes before it (history, kept here), cut into bands."""
+    for big in plane.split(*rect, raw_limit):
+        raw = plane.extract(*big)
+        options = {'dict': bytes(history)} if history else {}
+        data = lz4block.compress(raw, mode='high_compression',
+                                 compression=LINKED_LEVEL, store_size=False,
+                                 **options)
+        codec = proto.CODEC_LZ4_LINKED
+        if len(data) > len(raw) * LINKED_WORTHWHILE:
+            data, codec = raw, proto.CODEC_RAW
+        history += raw
+        del history[:-proto.HISTORY]
+        for start in range(0, len(data), limit):
+            last = start + limit >= len(data)
+            yield Band(proto.BAND_PIXELS if last else proto.BAND_PART, *big,
+                       number, data[start:start + limit], codec)
+
+
+def pixel_bands(plane, number, rect, limit, raw_limit, history=None):
+    """raw_limit above 0 allows LZ4, with that much after decompression.
+    With a history (a bytearray, empty at first), as linked blocks."""
+    if history is not None and lz4block is not None and raw_limit > 0:
+        yield from linked_bands(plane, number, rect, limit, raw_limit,
+                                history)
+        return
     if lz4block is None or raw_limit <= 0:
         for r in plane.split(*rect, limit):
             yield Band(proto.BAND_PIXELS, *r, number, plane.extract(*r))
@@ -109,8 +138,9 @@ def _planes(result, pixels):
     return [Plane(pixels, result.row_bytes, step, 1)]
 
 
-def bands(result, limit, raw_limit=0):
+def bands(result, limit, raw_limit=0, linked=False):
     """The Bands of a still picture, or what precedes an animation."""
+    history = bytearray() if linked else None
     yield from palette_bands(result, limit)
     if result.animated:
         yield from duration_bands(result.durations, limit)
@@ -120,7 +150,7 @@ def bands(result, limit, raw_limit=0):
     for number, plane in enumerate(_planes(result, result.pixels)):
         yield from pixel_bands(plane, number,
                                (0, 0, full_width, result.height),
-                               limit, raw_limit)
+                               limit, raw_limit, history)
 
 
 def changed_rects(difference):
@@ -140,17 +170,20 @@ def changed_rects(difference):
     return rects
 
 
-def frame_bands(result, index, base, limit, raw_limit=0):
+def frame_bands(result, index, base, limit, raw_limit=0, linked=False):
     """The Bands that turn frame base (NO_FRAME: nothing) into frame index."""
+    history = bytearray() if linked else None
     frame = result.frames[index]
     planes = _planes(result, chunky_to_planar(frame, result.depth))
     full = (0, 0, result.row_bytes * 8, result.height)
     if base == proto.NO_FRAME:
         for number, plane in enumerate(planes):
-            yield from pixel_bands(plane, number, full, limit, raw_limit)
+            yield from pixel_bands(plane, number, full, limit, raw_limit,
+                                   history)
         return
     difference = frame ^ result.frames[base]
     for number, plane in enumerate(planes):
         changed = (difference >> number) & 1
         for rect in changed_rects(changed.astype(bool)):
-            yield from pixel_bands(plane, number, rect, limit, raw_limit)
+            yield from pixel_bands(plane, number, rect, limit, raw_limit,
+                                   history)

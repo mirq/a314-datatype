@@ -11,6 +11,8 @@
 #define MSG_WORD(s, o) GET_BE16(MESSAGE(s) + (o))
 
 #define HEADER_SIZE 4
+/* Smallest rectangle worth collecting from parts. */
+#define MIN_BLOCK 4096
 #define MAX_MESSAGE_SIZE 36
 
 static LONG fail(struct PicSession *s, LONG error)
@@ -105,18 +107,28 @@ static LONG expect(struct PicSession *s, UBYTE type, LONG length)
 
 LONG pic_hello(struct PicSession *s)
 {
+	static const UBYTE zero[A314PIC_CONTROL_SIZE];
 	ULONG body[4];
+	int offer = s->io.stage_peek && s->io.idle &&
+		s->staging_size >= A314PIC_MIN_STAGING + A314PIC_CONTROL_SIZE;
 
+	if (offer)
+	{
+		s->staging_size -= A314PIC_CONTROL_SIZE;
+		s->io.stage_write(s->io.ctx, s->staging_size, zero,
+				  sizeof(zero));
+	}
 	s->half = (s->staging_size / 2) & ~3UL;
 	body[0] = A314PIC_VERSION;
 	body[1] = s->staging_address;
 	body[2] = s->staging_size;
-	body[3] = 0;
+	body[3] = offer ? A314PIC_HELLO_POLLED : 0;
 	if (send(s, A314PIC_HELLO, 0, ++s->seq, body, 4) ||
 	    expect(s, A314PIC_HELLO_ACK, sizeof(struct A314PicHelloAck)))
 		return s->error;
 	if (MSG_LONG(s, 4) != A314PIC_VERSION)
 		return fail(s, PICERR_PROTOCOL);
+	s->polled = offer && (MSG_LONG(s, 8) & A314PIC_CAP_POLLED);
 	s->max_file_size = MSG_LONG(s, 12);
 	return 0;
 }
@@ -283,39 +295,39 @@ static LONG read_info(struct PicSession *s,
 	return 0;
 }
 
-static LONG take_band(struct PicSession *s, struct PicSink *sink)
+static void copy_bytes(UBYTE *dst, const UBYTE *src, ULONG n)
+{
+	while (n--)
+		*dst++ = *src++;
+}
+
+/*
+ * Room for size bytes in the raw buffer, right behind the pixel bytes that
+ * came before them: linked blocks copy from those.
+ */
+static UBYTE *window(struct PicSession *s, ULONG size)
+{
+	if (s->raw_pos + size > s->raw_size)
+	{
+		/* Start again at the front, taking the history along. */
+		copy_bytes(s->raw, s->raw + s->raw_pos - s->raw_hist,
+			   s->raw_hist);
+		s->raw_pos = s->raw_hist;
+	}
+	return s->raw + s->raw_pos;
+}
+
+/* What a band in the bounce buffer holds goes to the sink. */
+static LONG apply_band(struct PicSession *s, struct PicSink *sink,
+		       UBYTE kind, UBYTE plane, UBYTE codec,
+		       ULONG x, ULONG y, ULONG w, ULONG h, ULONG length)
 {
 	const struct PicInfo *i = &s->info;
-	const UBYTE *m = MESSAGE(s);
-	ULONG offset, length, x, y, w, h;
-	UWORD seq;
-	UBYTE kind, plane, codec;
-	const UBYTE *data;
+	const UBYTE *data = s->bounce;
 
-	if (s->message_length != sizeof(struct A314PicBand))
+	if (s->pack_fill && kind != A314PIC_BAND_PART &&
+	    kind != A314PIC_BAND_PIXELS)
 		return fail(s, PICERR_PROTOCOL);
-
-	seq = MSG_SEQ(s);
-	offset = MSG_LONG(s, 4);
-	length = MSG_LONG(s, 8);
-	x = MSG_WORD(s, 12);
-	y = MSG_WORD(s, 14);
-	w = MSG_WORD(s, 16);
-	h = MSG_WORD(s, 18);
-	kind = m[20];
-	plane = m[21];
-	codec = m[22];
-
-	if ((offset != 0 && offset != s->half) ||
-	    length < 1 || length > s->half)
-		return fail(s, PICERR_PROTOCOL);
-
-	s->io.stage_read(s->io.ctx, s->bounce, offset, length);
-	/* The half is free again as soon as it has been copied. */
-	if (send(s, A314PIC_BAND_ACK, 0, seq, 0, 0))
-		return s->error;
-	data = s->bounce;
-
 	if (kind == A314PIC_BAND_PALETTE)
 	{
 		if (codec != A314PIC_CODEC_RAW || length != w * 3 ||
@@ -331,11 +343,29 @@ static LONG take_band(struct PicSession *s, struct PicSink *sink)
 		if (sink->durations)
 			sink->durations(sink->ctx, x, w, data);
 	}
+	else if (kind == A314PIC_BAND_PART)
+	{
+		if (!s->linked || length > s->pack_size - s->pack_fill)
+			return fail(s, PICERR_PROTOCOL);
+		copy_bytes(s->pack + s->pack_fill, data, length);
+		s->pack_fill += length;
+		return 0;
+	}
 	else if (kind == A314PIC_BAND_PIXELS)
 	{
 		ULONG row_pixels = i->width;
 		ULONG size;
 
+		if (s->pack_fill)
+		{
+			/* The end of a rectangle that came in parts. */
+			if (length > s->pack_size - s->pack_fill)
+				return fail(s, PICERR_PROTOCOL);
+			copy_bytes(s->pack + s->pack_fill, data, length);
+			data = s->pack;
+			length += s->pack_fill;
+			s->pack_fill = 0;
+		}
 		if (i->path == A314PIC_PATH_PLANAR)
 		{
 			row_pixels = i->row_bytes * 8;
@@ -348,7 +378,33 @@ static LONG take_band(struct PicSession *s, struct PicSink *sink)
 		/* Cannot overflow: both sides are at most 32768. */
 		size = row_size(i, w) * h;
 
-		if (codec == A314PIC_CODEC_LZ4)
+		if (s->linked)
+		{
+			UBYTE *out;
+			LONG got = -1;
+
+			if (size > s->raw_size - A314PIC_HISTORY)
+				return fail(s, PICERR_PROTOCOL);
+			out = window(s, size);
+			if (codec == A314PIC_CODEC_RAW && length == size)
+			{
+				copy_bytes(out, data, size);
+				got = size;
+			}
+			else if (codec == A314PIC_CODEC_LZ4)
+				got = lz4_decompress(data, length, out, size);
+			else if (codec == A314PIC_CODEC_LZ4_LINKED)
+				got = lz4_decompress_linked(data, length, out,
+							    size, s->raw_hist);
+			if (got != (LONG)size)
+				return fail(s, PICERR_PROTOCOL);
+			s->raw_pos += size;
+			s->raw_hist += size;
+			if (s->raw_hist > A314PIC_HISTORY)
+				s->raw_hist = A314PIC_HISTORY;
+			data = out;
+		}
+		else if (codec == A314PIC_CODEC_LZ4)
 		{
 			if (!s->raw || size > s->raw_size ||
 			    lz4_decompress(s->bounce, length, s->raw, size)
@@ -366,8 +422,108 @@ static LONG take_band(struct PicSession *s, struct PicSink *sink)
 	return 0;
 }
 
+static LONG take_band(struct PicSession *s, struct PicSink *sink)
+{
+	const UBYTE *m = MESSAGE(s);
+	ULONG offset, length;
+	UWORD seq;
+
+	if (s->message_length != sizeof(struct A314PicBand))
+		return fail(s, PICERR_PROTOCOL);
+
+	seq = MSG_SEQ(s);
+	offset = MSG_LONG(s, 4);
+	length = MSG_LONG(s, 8);
+
+	if ((offset != 0 && offset != s->half) ||
+	    length < 1 || length > s->half)
+		return fail(s, PICERR_PROTOCOL);
+
+	s->io.stage_read(s->io.ctx, s->bounce, offset, length);
+	/* The half is free again as soon as it has been copied. */
+	if (send(s, A314PIC_BAND_ACK, 0, seq, 0, 0))
+		return s->error;
+	return apply_band(s, sink, m[20], m[21], m[22], MSG_WORD(s, 12),
+			  MSG_WORD(s, 14), MSG_WORD(s, 16), MSG_WORD(s, 18),
+			  length);
+}
+
+static UBYTE next_seq(UBYTE seq)
+{
+	return seq == 255 ? 1 : seq + 1;
+}
+
+/* Before the request that bands answer: see struct A314PicSlot. */
+static void expect_bands(struct PicSession *s, int first)
+{
+	int slot;
+
+	s->pack_fill = 0;
+	s->raw_pos = 0;
+	s->raw_hist = 0;
+	if (!s->polled)
+		return;
+	for (slot = 0; slot < 2; slot++)
+		s->expect[slot] = next_seq(s->io.stage_peek(
+			s->io.ctx, slot * s->half + s->half - 1));
+	if (first)
+		s->slot = 0;
+}
+
+static LONG take_bands_polled(struct PicSession *s, struct PicSink *sink)
+{
+	const ULONG trailer = sizeof(struct A314PicSlot);
+
+	for (;;)
+	{
+		UBYTE t[sizeof(struct A314PicSlot)];
+		ULONG end = s->slot * s->half + s->half;
+		UBYTE seq = s->expect[s->slot];
+		ULONG count = 0;
+		ULONG length;
+
+		while (s->io.stage_peek(s->io.ctx, end - 1) != seq)
+		{
+			LONG state = s->io.idle(s->io.ctx, count++);
+
+			if (state < 0)
+				return fail(s, state);
+			if (state > 0)
+			{
+				/* Only a failure is reported while polling. */
+				if (receive(s))
+					return s->error;
+				return fail(s, PICERR_PROTOCOL);
+			}
+		}
+
+		s->io.stage_read(s->io.ctx, t, end - trailer, trailer);
+		length = GET_BE16(t + 8);
+		if (t[15] != seq || length > s->half - trailer)
+			return fail(s, PICERR_PROTOCOL);
+		if (length)
+			s->io.stage_read(s->io.ctx, s->bounce,
+					 end - trailer - length, length);
+		/* The slot is free again as soon as it has been copied. */
+		s->io.stage_write(s->io.ctx, s->staging_size + s->slot, &seq,
+				  1);
+		s->expect[s->slot] = next_seq(seq);
+		s->slot ^= 1;
+
+		if (t[10] == A314PIC_BAND_END)
+			return length ? fail(s, PICERR_PROTOCOL) : 0;
+		if (length < 1 ||
+		    apply_band(s, sink, t[10], t[11], t[12], GET_BE16(t),
+			       GET_BE16(t + 2), GET_BE16(t + 4),
+			       GET_BE16(t + 6), length))
+			return fail(s, PICERR_PROTOCOL);
+	}
+}
+
 static LONG take_bands(struct PicSession *s, struct PicSink *sink)
 {
+	if (s->polled)
+		return take_bands_polled(s, sink);
 	for (;;)
 	{
 		if (receive(s))
@@ -387,6 +543,8 @@ LONG pic_decode(struct PicSession *s, const struct A314PicParams *params,
 	UBYTE block[sizeof(struct A314PicParams)];
 	ULONG body[2];
 	ULONG ncolors = 0;
+	ULONG raw_band;
+	UWORD flags;
 	int i;
 
 	if (params->palette_mode == A314PIC_PALETTE_LOCKED)
@@ -407,9 +565,35 @@ LONG pic_decode(struct PicSession *s, const struct A314PicParams *params,
 	PUT_BE32(block + 24, params->background);
 	block[28] = params->screen_depth;
 	/* Offer LZ4 only with somewhere to decompress into. */
+	/*
+	 * A block on its own is sent compressed only if it then fits one
+	 * band: ask for blocks half as large again, a size that pictures
+	 * reach. One that had to shrink to a quarter never would.
+	 */
+	raw_band = (s->half - (s->polled ? sizeof(struct A314PicSlot) : 0))
+		* 3 / 2;
 	if (!s->raw)
-		PUT_BE16(block + 20, params->flags & ~A314PIC_P_LZ4);
-	PUT_BE32(block + 32, s->raw ? s->raw_size : 0);
+		raw_band = 0;
+	else if (raw_band > s->raw_size)
+		raw_band = s->raw_size;
+	flags = params->flags & ~A314PIC_P_LINKED;
+	if (!s->raw)
+		flags &= ~A314PIC_P_LZ4;
+	s->linked = 0;
+	if ((flags & A314PIC_P_LZ4) && s->pack &&
+	    s->raw_size >= A314PIC_HISTORY + 2 * MIN_BLOCK &&
+	    s->pack_size >= MIN_BLOCK)
+	{
+		/* A rectangle must fit the pack buffer and, twice, the room
+		 * behind the history. */
+		raw_band = (s->raw_size - A314PIC_HISTORY) / 2;
+		if (raw_band > s->pack_size)
+			raw_band = s->pack_size;
+		flags |= A314PIC_P_LINKED;
+		s->linked = 1;
+	}
+	PUT_BE16(block + 20, flags);
+	PUT_BE32(block + 32, raw_band);
 
 	/* The buffer holds at least 1024 bytes: block and 256 colours fit. */
 	s->io.stage_write(s->io.ctx, 0, block, sizeof(block));
@@ -417,6 +601,7 @@ LONG pic_decode(struct PicSession *s, const struct A314PicParams *params,
 		s->io.stage_write(s->io.ctx, sizeof(block), locked,
 				  ncolors * 3);
 
+	expect_bands(s, 1);
 	body[0] = 0;
 	body[1] = sizeof(block) + ncolors * 3;
 	if (send(s, A314PIC_DECODE, 0, ++s->seq, body, 2) || receive(s))
@@ -437,6 +622,7 @@ LONG pic_get_frame(struct PicSession *s, ULONG index, ULONG base,
 
 	if (s->error)
 		return s->error;
+	expect_bands(s, 0);
 	body[0] = index;
 	body[1] = base;
 	if (send(s, A314PIC_GET_FRAME, 0, ++s->seq, body, 2) ||

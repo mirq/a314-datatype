@@ -12,15 +12,34 @@ except ImportError:
     lz4block = None
 
 
+def next_seq(seq):
+    return 1 if seq == 255 else seq + 1
+
+
 class FakeAmiga:
+    polled_on = False
+
     def __init__(self, stream_id, data, params, staging=4096, address=1024,
-                 path=None, lazy=False, frames=(), abort_after=None):
+                 path=None, lazy=False, frames=(), abort_after=None,
+                 polled=False):
         self.stream_id = stream_id
         self.data = data
         self.params = params
+        # Like the Amiga, only with room for the control bytes.
+        polled = polled and staging >= proto.MIN_STAGING + proto.CONTROL_SIZE
+        self.offer_polled = polled
+        if polled:
+            staging -= proto.CONTROL_SIZE
         self.staging = staging
         self.address = address
         self.half = (staging // 2) & ~3
+        self.slot = 0
+        self.expect = [0, 0]
+        self.acked = [0, 0]
+        self.pack = bytearray()         # a rectangle arriving in parts
+        self.history = bytearray()      # pixel bytes linked blocks reach
+        self.part_bands = 0
+        self.linked_blocks = 0
         self.path = path                # (amiga path, size) for OPEN_PATH
         self.lazy = lazy                # acknowledge only when idle
         self.wanted = list(frames)      # (index, base) to fetch
@@ -66,6 +85,66 @@ class FakeAmiga:
         for start, end in self.owned:
             assert address + length <= start or address >= end, \
                 'the Pi wrote over a half the Amiga had not released'
+        if not self.polled_on or self.finished:
+            return
+        control = self.address + self.staging
+        assert address + length <= control or \
+            address >= control + proto.CONTROL_SIZE, \
+            'the Pi wrote to the control bytes'
+        for slot in range(2):
+            start = self.address + slot * self.half
+            if address + length <= start or address >= start + self.half:
+                continue
+            assert self.daemon.sram[start + self.half - 1] == \
+                self.acked[slot], 'the Pi wrote over a band not yet taken'
+
+    def seq_byte(self, slot):
+        return self.daemon.sram[self.address + (slot + 1) * self.half - 1]
+
+    def expect_bands(self, first):
+        """Before the request that bands answer, as session.c does."""
+        self.pack = bytearray()
+        self.history = bytearray()
+        if self.polled_on:
+            self.acked = [self.seq_byte(0), self.seq_byte(1)]
+            self.expect = [next_seq(v) for v in self.acked]
+            if first:
+                self.slot = 0
+
+    def wrote(self):
+        if self.polled_on and self.info is not None and not self.lazy:
+            self.take_slots()
+
+    def take_slots(self):
+        """Takes every band that has arrived, in order."""
+        while not self.finished and not self.aborting:
+            slot = self.slot
+            seq = self.seq_byte(slot)
+            if seq != self.expect[slot]:
+                return
+            end = self.address + (slot + 1) * self.half
+            trailer = self.daemon.sram[end - proto.SLOT.size:end]
+            x, y, w, h, length, kind, plane, codec, seq2 = \
+                proto.SLOT.unpack(trailer)
+            assert seq2 == seq and length <= self.half - proto.SLOT.size
+            start = end - proto.SLOT.size - length
+            data = bytes(self.daemon.sram[start:end - proto.SLOT.size])
+            self.band_count += 1
+            if self.abort_after is not None and \
+                    self.band_count >= self.abort_after:
+                self.aborting = True
+                self.send(proto.ABORT, seq=77)
+                return
+            self.daemon.sram[self.address + self.staging + slot] = seq
+            self.acked[slot] = seq
+            self.expect[slot] = next_seq(seq)
+            self.slot = slot ^ 1
+            if kind == proto.BAND_END:
+                assert length == 0
+                self.done()
+                return
+            assert length > 0
+            self.take(kind, x, y, w, h, plane, codec, data)
 
     def finish(self):
         self.finished = True
@@ -77,8 +156,13 @@ class FakeAmiga:
     def receive(self, msg_type, payload):
         if msg_type == A314d.MSG_CONNECT_RESPONSE:
             assert payload == b'\0'
+            if self.offer_polled:
+                control = self.address + self.staging
+                self.daemon.sram[control:control + proto.CONTROL_SIZE] = \
+                    bytes(proto.CONTROL_SIZE)
             self.send(proto.HELLO, proto.HELLO_BODY.pack(
-                proto.VERSION, self.address, self.staging, 0))
+                proto.VERSION, self.address, self.staging,
+                proto.HELLO_POLLED if self.offer_polled else 0))
         elif msg_type == A314d.MSG_DATA:
             kind, flags, seq = proto.HDR.unpack_from(payload)
             self.message(kind, flags, seq, payload[proto.HDR.size:])
@@ -90,6 +174,8 @@ class FakeAmiga:
     def message(self, kind, flags, seq, body):
         if kind == proto.HELLO_ACK:
             self.hello_ack = proto.HELLO_ACK_BODY.unpack(body)
+            self.polled_on = self.offer_polled and bool(
+                self.hello_ack[1] & proto.CAP_POLLED)
             if self.path:
                 name = self.path[0].encode('latin-1')
                 self.poke(0, name)
@@ -109,6 +195,7 @@ class FakeAmiga:
         elif kind == proto.INFO:
             self.got_info(proto.INFO_BODY.unpack(body))
         elif kind == proto.BAND:
+            assert not self.polled_on, 'a BAND message in a polled session'
             band = proto.BAND_BODY.unpack(body)
             offset, length = band[0], band[1]
             assert offset in (0, self.half) and length <= self.half
@@ -127,6 +214,7 @@ class FakeAmiga:
             index, duration = proto.FRAME_BODY.unpack(body)
             self.current = (index, duration)
         elif kind == proto.DONE:
+            assert not self.polled_on, 'DONE in a polled session'
             assert not self.pending, 'DONE before all bands were taken'
             self.done()
         elif kind == proto.ERROR:
@@ -141,7 +229,10 @@ class FakeAmiga:
             raise AssertionError(f'unexpected message {kind}')
 
     def idle(self):
-        if self.pending and not self.aborting:
+        if self.polled_on:
+            if self.info is not None:
+                self.take_slots()
+        elif self.pending and not self.aborting:
             self.take_band()
 
     def upload(self):
@@ -161,6 +252,7 @@ class FakeAmiga:
     def decode(self):
         block = self.params.pack()
         self.poke(0, block)
+        self.expect_bands(True)
         self.send(proto.DECODE, proto.DECODE_BODY.pack(0, len(block)))
 
     def got_info(self, fields):
@@ -181,6 +273,24 @@ class FakeAmiga:
         offset, length, x, y, w, h, kind, plane, codec = band
         start = self.address + offset
         data = bytes(self.daemon.sram[start:start + length])
+        self.take(kind, x, y, w, h, plane, codec, data)
+        self.owned.pop(0)
+        self.send(proto.BAND_ACK, seq=seq)
+
+    def take(self, kind, x, y, w, h, plane, codec, data):
+        linked = bool(self.params.flags & proto.P_LINKED)
+        if kind == proto.BAND_PART:
+            assert linked, 'a rectangle in parts without P_LINKED'
+            self.pack += data
+            self.part_bands += 1
+            assert len(self.pack) < self.params.max_raw_band
+            return
+        assert not self.pack or kind == proto.BAND_PIXELS
+        if self.pack:
+            data = bytes(self.pack) + data
+            self.pack = bytearray()
+            assert len(data) <= self.params.max_raw_band
+        length = len(data)
         if kind == proto.BAND_PALETTE:
             assert length == w * 3
             self.palette[x * 3:(x + w) * 3] = data
@@ -188,9 +298,8 @@ class FakeAmiga:
             assert x == len(self.durations) and length == w * 2
             self.durations += struct.unpack(f'>{w}H', data)
         else:
+            assert kind == proto.BAND_PIXELS
             self.apply(x, y, w, h, plane, codec, data)
-        self.owned.pop(0)
-        self.send(proto.BAND_ACK, seq=seq)
 
     def apply(self, x, y, w, h, plane, codec, data):
         info = self.info
@@ -202,12 +311,24 @@ class FakeAmiga:
             bpp = row_bytes // info['width']
             left, n = x * bpp, w * bpp
         assert left + n <= row_bytes and y + h <= info['height']
+        linked = bool(self.params.flags & proto.P_LINKED)
         if codec == proto.CODEC_LZ4:
             assert self.params.flags & proto.P_LZ4
             assert n * h <= self.params.max_raw_band
             data = lz4block.decompress(data, uncompressed_size=n * h)
             self.lz4_bands += 1
+        elif codec == proto.CODEC_LZ4_LINKED:
+            assert linked and n * h <= self.params.max_raw_band
+            options = {'dict': bytes(self.history)} if self.history else {}
+            data = lz4block.decompress(data, uncompressed_size=n * h,
+                                       **options)
+            self.linked_blocks += 1
+        else:
+            assert codec == proto.CODEC_RAW
         assert len(data) == n * h
+        if linked:
+            self.history += data
+            del self.history[:-proto.HISTORY]
         for row in range(h):
             at = (y + row) * row_bytes + left
             self.planes[plane][at:at + n] = data[row * n:(row + 1) * n]
@@ -225,6 +346,7 @@ class FakeAmiga:
                 if base == proto.NO_FRAME:
                     for p in self.planes:
                         p[:] = bytes(len(p))
+                self.expect_bands(False)
                 self.send(proto.GET_FRAME,
                           proto.GET_FRAME_BODY.pack(index, base), seq=5)
                 return

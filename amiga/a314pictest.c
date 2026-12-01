@@ -443,8 +443,10 @@ static void report(struct PicEngine *e, struct Picture *p, ULONG ms)
 	Printf("delivered %ld x %ld\n", i->width, i->height);
 	Printf("Path %s, depth %ld, ", (LONG)paths[i->path], (LONG)i->depth);
 	Printf("%ld colours, %ld frame(s)\n", (LONG)i->ncolors, i->nframes);
-	Printf("Staging %ld bytes of A314 memory, LZ4 %s\n", e->staging_size,
-	       (LONG)(e->session.raw ? "offered" : "off"));
+	Printf("Staging %ld bytes of A314 memory, LZ4 %s, bands %s\n",
+	       e->staging_size, (LONG)(!e->session.raw ? "off" :
+	       e->session.linked ? "linked" : "offered"),
+	       (LONG)(e->session.polled ? "polled" : "by message"));
 	Printf("File %s\n", (LONG)(e->from_pi ?
 	       "read by the Pi" : "sent from the Amiga"));
 	Printf("%ld ms, %ld pixel bytes\n", ms, p->received);

@@ -329,6 +329,10 @@ def _nearest_lut(palette):
     return lut
 
 
+# Rows dithered at a time; a multiple of the 4 rows of the pattern.
+ORDERED_STRIP = 64
+
+
 def _bayer(height, width):
     return np.tile(BAYER4, (height // 4 + 1, width // 4 + 1))[:height, :width]
 
@@ -336,13 +340,20 @@ def _bayer(height, width):
 def _map_to_palette(rgb, palette, dither):
     n = len(palette)
     if dither == proto.DITHER_ORDERED:
-        pixels = np.asarray(rgb, dtype=np.float32)
         # About the distance between neighbouring palette colours.
         spread = 255.0 / max(1.0, n ** (1.0 / 3.0))
-        noise = _bayer(rgb.height, rgb.width)[:, :, None] * spread
-        c = np.clip(pixels + noise, 0, 255).astype(np.uint16) >> 3
-        keys = (c[..., 0] << 10) | (c[..., 1] << 5) | c[..., 2]
-        return _nearest_lut(palette)[keys]
+        lut = _nearest_lut(palette)
+        source = np.asarray(rgb)
+        out = np.empty(source.shape[:2], dtype=np.uint8)
+        # In strips: as floats the whole of a large picture takes twelve
+        # times its size, more than a small Pi has.
+        for top in range(0, rgb.height, ORDERED_STRIP):
+            pixels = source[top:top + ORDERED_STRIP].astype(np.float32)
+            noise = _bayer(len(pixels), rgb.width)[:, :, None] * spread
+            c = np.clip(pixels + noise, 0, 255).astype(np.uint16) >> 3
+            keys = (c[..., 0] << 10) | (c[..., 1] << 5) | c[..., 2]
+            out[top:top + len(pixels)] = lut[keys]
+        return out
     # Pillow wants 256 entries; repeats of colour 0 are folded back onto it.
     full = np.concatenate([palette, np.repeat(palette[:1], 256 - n, axis=0)])
     pal_img = Image.new('P', (1, 1))

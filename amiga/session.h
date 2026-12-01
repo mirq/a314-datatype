@@ -43,6 +43,14 @@ struct PicIO
 	 */
 	LONG (*file_read)(void *file_ctx, void *dst, ULONG length);
 	void *file_ctx;
+	/*
+	 * For polled bands; both NULL if the staging buffer cannot be watched.
+	 * stage_peek reads one byte of it, cheaply. idle is called between
+	 * looks, with the number of calls so far in this wait; it returns 0 to
+	 * go on, 1 if a message has arrived, or a PICERR_ code.
+	 */
+	UBYTE (*stage_peek)(void *ctx, ULONG offset);
+	LONG (*idle)(void *ctx, ULONG count);
 };
 
 struct PicInfo
@@ -85,12 +93,27 @@ struct PicSession
 	UBYTE *bounce;		/* half bytes */
 	UBYTE *raw;		/* raw_size bytes for LZ4, or NULL */
 	ULONG raw_size;
+	/*
+	 * For rectangles that take several bands, or NULL. With it and a raw
+	 * buffer of more than A314PIC_HISTORY, linked LZ4 blocks are offered.
+	 */
+	UBYTE *pack;
+	ULONG pack_size;
 
 	ULONG message[(A314PIC_READ_SIZE + 3) / 4];
 	LONG message_length;
 	UWORD seq;
 	ULONG max_file_size;
 	struct PicInfo info;
+
+	UBYTE linked;		/* P_LINKED was offered */
+	ULONG pack_fill;	/* bytes of the rectangle being collected */
+	ULONG raw_pos;		/* where in raw the next rectangle goes */
+	ULONG raw_hist;		/* pixel bytes in front of it */
+
+	UBYTE polled;		/* bands come without messages */
+	UBYTE slot;		/* the slot the next band comes in */
+	UBYTE expect[2];	/* the sequence number it will have */
 
 	LONG error;		/* first failure, 0 if none */
 	char error_text[PIC_TEXT_SIZE];

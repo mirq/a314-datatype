@@ -17,9 +17,9 @@ installed on both sides.
 
 ## Status
 
-Tested on the host and in an emulator (see [Testing](#testing)). **Not yet run
-on real hardware.** Read [What has not been tested](#what-has-not-been-tested)
-before relying on it.
+Tested on the host, in an emulator and, on 2026-12-01, on a real A4000 with
+a TF4060 (68060, AmigaOS 3.9, picture.datatype 45.7, P96 on a Radeon 9200); see
+[Testing](#testing) and [On the TF4060](#on-the-tf4060).
 
 ## Install
 
@@ -73,10 +73,12 @@ and `#` start comments. The same keys work with `A314PicTest ... SET`.
 | `HAM` | `No` | `6` or `8`: HAM on native screens (8 needs AGA) |
 | `LockToScreen` | `Auto` | dither to the default screen's own colours. `Auto`: on native screens with up to 256 colours |
 | `LZ4` | `Yes` | allow compressed bands |
+| `Linked` | `Yes` | LZ4 blocks that copy from the rows above and span several bands; `No`: each band on its own |
 | `PiPath` | `Yes` | let the Pi read files on PI0: itself |
+| `Polled` | `Yes` | take bands by watching A314 memory, not with a message each (much faster; `No` is the older way) |
 | `MaxWidth`, `MaxHeight` | `8192` | larger pictures are scaled down |
 | `MemShare` | `50` | percent of the largest free block a picture may take |
-| `StagingKB` | `4` | A314 memory used while loading (less if short) |
+| `StagingKB` | `12` | A314 memory used while loading; all but 1 KB of what is free if less |
 | `Background` | `000000` | colour behind transparent pixels |
 | `HelloTimeout`, `Timeout` | `15`, `60` | seconds |
 
@@ -102,9 +104,20 @@ memory share, or what the Pi can decode (40 megapixels; JPEG up to 200).
 * File data, parameters, palette and pixels go through a staging buffer in A314
   memory, used as two halves so that one side fills while the other empties. On
   the TF4060 only about 14 KB exist and other a314 drivers share them, so the
-  size is negotiated, 4 KB by default, down to 1 KB.
-* Pictures are sent as rectangles that fit half the buffer, LZ4 compressed when
-  that saves at least 15 %.
+  size is negotiated: as much as is free less 1 KB, at most 12 KB by default,
+  down to 1 KB.
+* Pictures are sent as rectangles of up to 16 KB, each an LZ4 block that may
+  copy from the 64 KB of pixels before it, cut into pieces that fit half the
+  buffer. (A photograph dithered to a palette does not compress one small
+  piece at a time; with the rows above in reach it shrinks by a fifth to a
+  half.) With `Linked = No`, or an older peer, each piece is a rectangle and
+  an LZ4 block of its own.
+* On the TF4060, where the processor reaches A314 memory itself, the Amiga
+  does not wait for a message per rectangle: it watches a byte of the buffer
+  that the Pi writes last, and the Pi reads back a byte the Amiga sets when
+  it has copied the rectangle (`struct A314PicSlot` in `amiga/protocol.h`). A
+  stream message costs a314d some ten SPI transfers; the buffer is small, so
+  there are thousands of rectangles in a large picture.
 * A still picture is loaded completely inside `OM_NEW`; the connection is then
   closed and the object is an ordinary picture.
 * An animation is also fetched completely in `OM_NEW`, as differences between
@@ -139,20 +152,47 @@ memory share, or what the Pi can decode (40 megapixels; JPEG up to 200).
   host. Files are opened through datatypes.library and the pixels the objects
   hold are compared with the sources; repeated loads must not lose memory.
 
+### On the TF4060
+
+Run on 2026-12-01 through `A314PicTest` and MultiView: JPEG, PNG, WebP and
+GIF, the chunky, RGB565, RGB24, ARGB and planar paths, animated GIF, and files
+from RAM: and PI0:.
+
+The link sets the pace. A 2000 x 3000 picture is 6 MB of 8 bit pixels; with it
+already rendered on the Pi:
+
+| | staging | time |
+|---|---|---|
+| network and PiDisk loaded, a message per band | 1856 bytes | 10.7-11.0 s |
+| the same, bands polled | 2752 bytes | 9.1-10.1 s |
+| network stopped (`NetShutdown`), a message per band | 8896 bytes | 7.4-7.6 s |
+| network stopped, bands polled | 8896 bytes | 6.3-6.7 s |
+| network stopped, polled, `Dither = None` | 8896 bytes | 3.4-4.7 s |
+
+That is about 0.86 µs per byte on the wire and 1.1 ms per band: a314d moves
+A314 memory over SPI at 12 MHz, and every request to it has a fixed cost. Of
+the 14 KB of A314 memory a314eth holds 6 KB and a314fs 4.3 KB. The Pi (a Zero
+2 W) takes about 7 s to decode and dither such a picture the first time. Linked
+LZ4 blocks and ordered dithering were not measured on the hardware. Scaled to
+the screen (`MaxWidth`, `MaxHeight`) the same file opens in 2 to 3.4 s.
+
+Seen there and not explained: while a picture is transferred, other a314
+streams (a remote shell, a debugging agent) lost their connections.
+
+animation.datatype 44.18 garbled animations whose width is not a multiple of
+64 on that machine, stock IFF ANIM included; the cause was the pitch the
+Radeon9200 P96 driver gave off-screen bitmaps (fixed in its release 0.52), not
+this class.
+
 ### What has not been tested
 
-* Anything on real hardware: the real `a314-tf.device`, the SPI bus, speed.
-  Emulator and host timings say nothing about the TF4060.
-* picture.datatype 43 and later (AmigaOS 3.9, 3.2): the chunky, truecolour and
-  alpha paths. Their data is checked up to the sink on the host, but
-  `PDTM_WRITEPIXELARRAY` has never been called.
-* RTG screens, including the truecolour display of `A314PicTest`.
-* The shortcut for files on PI0: with a real a314fs. The service side and the
-  fallback to sending the file are tested; `NameFromLock` on a314fs is not.
-* HAM pictures shown through the datatype (the data is verified through
-  `A314PicTest SAVE`).
+* Linked LZ4 blocks and the strip-wise ordered dithering on the hardware: the
+  Pi ran a service without them when the timings above were taken.
+* Native (chip set) screens, HAM pictures shown through the datatype, and
+  AmigaOS 3.1 or 3.2 on real hardware: the machine has an RTG Workbench and
+  picture.datatype 45.
 * Several programs loading pictures at the same time on the Amiga.
-* Installation on a Pi (`install.sh` was tried against a scratch directory).
+* The clockport variants of a314, where bands still take a message each.
 
 ### Known limits
 
@@ -163,14 +203,3 @@ memory share, or what the Pi can decode (40 megapixels; JPEG up to 200).
   frames.
 * The reported nominal size is the delivered size, also for scaled pictures.
 * Saving (`DTM_WRITE` to PNG or JPEG) is not provided.
-
-### Suggested first run on hardware
-
-1. Install both sides; check `A314PicTest small.png NOSHOW`.
-2. The same with a large JPEG, once from the Amiga's disk and once from PI0:
-   (the output says whether the Pi read the file itself).
-3. Repeat with the network and disk drivers loaded, and note the staging size.
-4. MultiView on a JPEG, a transparent PNG, an animated GIF.
-5. On 3.9/3.2 with RTG: JPEG, palette PNG and a PNG with alpha.
-6. `systemctl stop a314d` during a load: the Amiga must report an error after
-   the time limit, not hang.

@@ -22,6 +22,20 @@ int main(void)
 		result = lz4_decompress(src, n, dst, size);
 		if (result > (LONG)size)
 			return 1;
+		free(dst);
+
+		/* With history: matches may reach back to the allocation's
+		 * start and no further. */
+		{
+			ULONG history = rand() % 40;
+
+			dst = malloc(history + size ? history + size : 1);
+			memset(dst, 0, history);
+			result = lz4_decompress_linked(src, n, dst + history,
+						       size, history);
+			if (result > (LONG)size)
+				return 1;
+		}
 		free(src);
 		free(dst);
 	}

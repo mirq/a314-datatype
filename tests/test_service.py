@@ -50,9 +50,12 @@ class ServiceTest(unittest.TestCase):
         cls.dir.cleanup()
         assert 'Traceback' not in text, text
 
+    polled = False
+
     def amiga(self, data, p, **kw):
-        stream = ServiceTest.next_stream
-        ServiceTest.next_stream += 2
+        stream = type(self).next_stream
+        type(self).next_stream += 2
+        kw.setdefault('polled', self.polled)
         return FakeAmiga(stream, data, p, **kw)
 
     def run_one(self, data, p, **kw):
@@ -346,6 +349,40 @@ class ServiceTest(unittest.TestCase):
     def test_compressed_animation(self):
         self.check_animation('GIF', proto.P_LZ4)
 
+    @unittest.skipIf(lz4block is None, 'python lz4 is not installed')
+    def test_linked_animation(self):
+        self.check_animation('GIF', proto.P_LZ4 | proto.P_LINKED)
+
+    @unittest.skipIf(lz4block is None, 'python lz4 is not installed')
+    def test_linked_blocks(self):
+        """Rectangles larger than a band, compressed against the rows above."""
+        linked = proto.P_LZ4 | proto.P_LINKED
+        # A dithered gradient: nothing for a block alone, much with history.
+        smooth = images.encode(images.gradient(500, 300), 'PNG')
+        for data, p, shrinks in (
+                (smooth, params(depth=8, flags=proto.P_V43 | proto.P_RTG),
+                 True),
+                (smooth, params(flags=V43_RTG24 | proto.P_FULL_QUALITY), True),
+                (smooth, params(depth=5), True),
+                (images.encode(images.noise(300, 200), 'PNG'),
+                 params(flags=V43_RTG24 | proto.P_FULL_QUALITY), False)):
+            with self.subTest(path=p.path, flags=p.flags, shrinks=shrinks):
+                before = self.daemon.bytes_moved
+                plain = self.run_one(data, p, staging=2048)
+                middle = self.daemon.bytes_moved
+                p.flags |= linked
+                p.max_raw_band = 8192
+                packed = self.run_one(data, p, staging=2048)
+                after = self.daemon.bytes_moved
+                self.assert_ok(packed)
+                self.assertEqual(packed.planes, plain.planes)
+                self.assertGreater(packed.part_bands, 0)
+                if shrinks:
+                    self.assertGreater(packed.linked_blocks, 0)
+                    self.assertLess(after - middle, (middle - before) * 0.9)
+                else:
+                    self.assertEqual(packed.linked_blocks, 0)
+
     def test_animation_fits_the_total_budget(self):
         data, frames, _ = images.animation('GIF')
         a = self.run_one(data, params(depth=4, flags=proto.P_ANIM,
@@ -412,6 +449,25 @@ class ServiceTest(unittest.TestCase):
         # The service is still well.
         self.assert_ok(self.run_one(
             images.encode(images.noise(), 'PNG'), params()))
+
+
+class PolledServiceTest(ServiceTest):
+    """The same, with bands handed over without messages."""
+
+    polled = True
+
+    def test_bands_are_polled(self):
+        a = self.run_one(images.encode(images.gradient(), 'PNG'),
+                         params(flags=V43_RTG24))
+        self.assert_ok(a)
+        self.assertTrue(a.polled_on)
+        self.assertGreater(a.band_count, 2)
+
+    def test_message_mode_still_works(self):
+        a = self.run_one(images.encode(images.gradient(), 'PNG'),
+                         params(flags=V43_RTG24), polled=False)
+        self.assert_ok(a)
+        self.assertFalse(a.polled_on)
 
 
 if __name__ == '__main__':
